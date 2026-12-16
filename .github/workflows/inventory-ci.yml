@@ -1,0 +1,111 @@
+name: Inventory CI and staging rehearsal
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      simulate_smoke_failure:
+        description: Inject a bad setting in the staging candidate
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build check
+        run: bash -n scripts/check-config.sh
+      - name: Test inventory configuration
+        run: bash scripts/check-config.sh config/inventory.env
+      - name: Check validator rejection behavior
+        shell: bash
+        run: |
+          bad=$(mktemp)
+          printf 'REQUEST_TIMEOUT_SECONDS=99\n' > "$bad"
+          result=0
+          bash scripts/check-config.sh "$bad" || result=$?
+          rm -- "$bad"
+          test "$result" -eq 1
+      - name: Package tested files
+        run: |
+          mkdir -p dist
+          printf '%s\n' "$GITHUB_SHA" > dist/revision.txt
+          tar -czf dist/inventory.tgz config/inventory.env scripts/check-config.sh
+          (cd dist && sha256sum inventory.tgz revision.txt > SHA256SUMS)
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: inventory-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  staging:
+    needs: ci
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    environment: lab-staging
+    concurrency:
+      group: inventory-lab-staging
+      cancel-in-progress: false
+    env:
+      LAB_SITE: ${{ vars.LAB_SITE || 'training' }}
+      SIMULATE_FAILURE: ${{ inputs.simulate_smoke_failure || false }}
+    steps:
+      - name: Checkout approved rollback tag
+        uses: actions/checkout@v7
+        with:
+          ref: refs/tags/v1.0.0
+          path: baseline
+          persist-credentials: false
+      - name: Download the tested bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: inventory-${{ github.sha }}
+          path: bundle
+      - name: Verify the bundle and promote candidate
+        shell: bash
+        run: |
+          (cd bundle && sha256sum --check SHA256SUMS)
+          test "$(cat bundle/revision.txt)" = "$GITHUB_SHA"
+
+          root=$(mktemp -d)
+          mkdir -p "$root/candidate" "$root/previous/config"
+          tar -xzf bundle/inventory.tgz -C "$root/candidate"
+          cp -- baseline/config/inventory.env "$root/previous/config/inventory.env"
+          printf 'Rollback tag=v1.0.0 commit=%s\n' "$(git -C baseline rev-parse HEAD)"
+          bash baseline/scripts/check-config.sh "$root/previous/config/inventory.env"
+
+          validator="$root/candidate/scripts/check-config.sh"
+          ln -s "$root/previous" "$root/current"
+
+          if [[ "$SIMULATE_FAILURE" == true ]]; then
+            printf 'REQUEST_TIMEOUT_SECONDS=0\n' > "$root/candidate/config/inventory.env"
+          fi
+
+          switch_release() {
+            ln -s "$1" "$root/next"
+            mv -Tf -- "$root/next" "$root/current"
+          }
+
+          switch_release "$root/candidate"
+          printf 'Site=%s revision=%s\n' "$LAB_SITE" "$GITHUB_SHA"
+          if bash "$validator" "$root/current/config/inventory.env"; then
+            printf 'SMOKE PASS: candidate remains active\n'
+          else
+            printf 'SMOKE FAIL: restoring previous validated configuration\n' >&2
+            switch_release "$root/previous"
+            bash baseline/scripts/check-config.sh "$root/current/config/inventory.env"
+            printf 'ROLLBACK VERIFIED\n'
+            exit 1
+          fi
